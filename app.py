@@ -1,5 +1,6 @@
 import calendar
 import math
+import os
 import sqlite3
 from datetime import date, datetime
 
@@ -17,9 +18,14 @@ CATEGORIES = ("Food", "Transport", "Bills", "Health", "Entertainment",
 DESCRIPTION_MAX = 200
 MIN_AMOUNT = 0.01
 MAX_AMOUNT = 10_000_000
+NAME_MAX = 100
+EMAIL_MAX = 254
+PASSWORD_MAX = 128
 
 app = Flask(__name__)
-app.secret_key = "spendly-dev-secret-change-me"  # development only
+# Set SPENDLY_SECRET_KEY in any real deployment; the fallback is dev-only.
+app.secret_key = os.environ.get("SPENDLY_SECRET_KEY", "spendly-dev-secret-change-me")
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 with app.app_context():
     init_db()
@@ -43,13 +49,18 @@ def register():
         abort(405)
 
     name = request.form.get("name", "").strip()
-    email = request.form.get("email", "").strip()
+    email = request.form.get("email", "").strip().lower()
     password = request.form.get("password", "")
     confirm_password = request.form.get("confirm_password", "")
 
     # 1. All fields non-empty
     if not name or not email or not password or not confirm_password:
         flash("All fields are required.", "error")
+        return render_template("register.html"), 200
+
+    if (len(name) > NAME_MAX or len(email) > EMAIL_MAX
+            or len(password) > PASSWORD_MAX):
+        flash("Name, email or password is too long.", "error")
         return render_template("register.html"), 200
 
     # 2. Passwords match
@@ -75,14 +86,16 @@ def login():
     if request.method != "POST":
         abort(405)
 
-    email = request.form.get("email", "").strip()
+    email = request.form.get("email", "").strip().lower()
     password = request.form.get("password", "")
 
-    user = get_user_by_email(email) if email and password else None
+    valid_input = email and password and len(password) <= PASSWORD_MAX
+    user = get_user_by_email(email) if valid_input else None
     if user is None or not check_password_hash(user["password_hash"], password):
         flash("Invalid email or password.", "error")
         return render_template("login.html"), 200
 
+    session.clear()  # avoid carrying over pre-login session data
     session["user_id"] = int(user["id"])
     return redirect(url_for("landing"))
 
@@ -98,7 +111,7 @@ def privacy():
 
 
 # ------------------------------------------------------------------ #
-# Placeholder routes — students will implement these                  #
+# Logout and helpers                                                  #
 # ------------------------------------------------------------------ #
 
 @app.route("/logout")
@@ -115,6 +128,18 @@ def inject_nav_user():
         return {"nav_user_name": None}
     user = get_user_by_id(user_id)
     return {"nav_user_name": user["name"] if user else None}
+
+
+def _current_user_id():
+    """Return the logged-in user's id, or None.
+
+    Clears the session if it points at a user that no longer exists.
+    """
+    user_id = session.get("user_id")
+    if user_id and get_user_by_id(user_id) is None:
+        session.clear()
+        return None
+    return user_id
 
 
 def _parse_iso_date(value):
@@ -259,7 +284,8 @@ def _validate_expense_form(form):
 
 @app.route("/expenses/add", methods=["GET", "POST"])
 def add_expense():
-    if not session.get("user_id"):
+    user_id = _current_user_id()
+    if not user_id:
         return redirect(url_for("login"))
 
     if request.method == "GET":
@@ -277,14 +303,14 @@ def add_expense():
         return render_template("add_expense.html", categories=CATEGORIES,
                                values=values), 200
 
-    insert_expense(session["user_id"], cleaned["amount"], cleaned["category"],
+    insert_expense(user_id, cleaned["amount"], cleaned["category"],
                    cleaned["date"], cleaned["description"])
     return redirect(url_for("profile"))
 
 
 @app.route("/expenses/<int:id>/edit", methods=["GET", "POST"])
 def edit_expense(id):
-    user_id = session.get("user_id")
+    user_id = _current_user_id()
     if not user_id:
         return redirect(url_for("login"))
 
@@ -319,16 +345,14 @@ def edit_expense(id):
 
 @app.route("/expenses/<int:id>/delete", methods=["POST"])
 def delete_expense_route(id):
-    user_id = session.get("user_id")
+    user_id = _current_user_id()
     if not user_id:
         return redirect(url_for("login"))
 
-    if get_expense_by_id(id, user_id) is None:
-        abort(404)
     if delete_expense(id, user_id) == 0:
         abort(404)
     return redirect(url_for("profile"))
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5001)
+    app.run(debug=os.environ.get("FLASK_DEBUG", "1") == "1", port=5001)
